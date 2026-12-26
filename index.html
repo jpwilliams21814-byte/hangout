@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Hangout</title>
+<meta name="claude:search" content="A 3D social hangout where you walk a customizable blocky avatar around a neon plaza, chat in speech bubbles and jump. Can be hosted as a Discord Activity so friends share a room.">
+<style>
+:root{color-scheme:dark}
+html,body{margin:0;height:100%;overflow:hidden;background:#12102a;color:#fff;font:600 15px system-ui,sans-serif;touch-action:none}
+canvas{width:100%;height:100%;display:block}
+.bar{position:fixed;left:8px;right:8px;display:flex;gap:6px;flex-wrap:wrap}
+#top{top:calc(8px + env(safe-area-inset-top,0px))}
+#chat{bottom:calc(8px + env(safe-area-inset-bottom,0px));flex-wrap:nowrap}
+button,input{font:inherit;color:#fff;background:#2a2660;border:1px solid #766cff;border-radius:10px;padding:9px 11px}
+#say{flex:1;min-width:0}
+#stick{position:fixed;left:18px;bottom:calc(70px + env(safe-area-inset-bottom,0px));width:120px;height:120px;border-radius:50%;background:#ffffff18;border:2px solid #766cff}
+#info{width:100%;font-size:13px;opacity:.8}
+#presets{top:calc(128px + env(safe-area-inset-top,0px));flex-wrap:nowrap;overflow-x:auto;touch-action:pan-x}
+#presets button{white-space:nowrap;border-radius:20px;background:#1b1842cc}
+#tags div{position:fixed;transform:translate(-50%,-100%);pointer-events:none;text-align:center;text-shadow:0 1px 3px #000;font-size:13px;max-width:180px}
+#tags b{display:block;background:#fff;color:#111;text-shadow:none;border-radius:10px;padding:4px 9px;margin-bottom:3px}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="top" class="bar"><button data-k="0">Shirt</button><button data-k="1">Fur</button><button data-k="2">Species</button><button data-k="3">Hat</button><button data-k="4">Eyes</button><button id="rand">Random</button><div id="info"></div></div>
+<div id="stick"></div>
+<div id="presets" class="bar"></div>
+<div id="tags"></div>
+<div id="chat" class="bar"><input id="say" maxlength="80" placeholder="Say something"><button id="send">Send</button><button id="hop">Jump</button></div>
+<script>
+// Paste your Supabase "anon public" key here to see friends
+const ANON_KEY='sb_publishable_jDvl_RryIcQHI9qzJ8IuCA_q2zKB8Fv';
+const PROJECT='https://npfmqhxwkutnobvbtnuj.supabase.co';
+const $=id=>document.getElementById(id),c=$('c');
+const COLORS=['#ff4d6d','#ff8c42','#ffd83b','#7ddf64','#2ec4b6','#3a86ff','#7b61ff','#d65db1','#f2e9dc','#8d5524','#c68642','#333344'];
+const COUNTS=[12,12,6,6,4];
+const params=new URLSearchParams(location.search),inDiscord=params.has('frame_id');
+const rand=()=>COUNTS.map(n=>Math.floor(Math.random()*n));
+const valid=a=>Array.isArray(a)&&a.length===5&&a.every((v,i)=>Number.isInteger(v)&&v>=0&&v<COUNTS[i]);
+let look;try{look=JSON.parse(localStorage.getItem('look'))}catch{}
+if(!valid(look))look=rand();
+const me={id:Math.random().toString(36).slice(2),name:'Guest'+Math.floor(Math.random()*1000),x:0,y:0,z:0,a:Math.PI,look,text:'',until:0};
+let vy=0,yaw=0,W,H,channel,status='Solo preview';
+const others=new Map();
+function save(){try{localStorage.setItem('look',JSON.stringify(me.look))}catch{}send()}
+document.querySelectorAll('[data-k]').forEach(b=>b.onclick=()=>{const k=+b.dataset.k;me.look[k]=(me.look[k]+1)%COUNTS[k];save()});
+$('rand').onclick=()=>{me.look=rand();save()};
+function say(){const t=$('say').value.trim();if(!t)return;me.text=t;me.until=Date.now()+6000;$('say').value='';send()}
+$('send').onclick=say;
+function jump(){if(me.y===0)vy=7}
+$('hop').onclick=jump;
+let joy={x:0,z:0},drag=null;const keys={};
+addEventListener('keydown',e=>{if(e.target===$('say')){if(e.key==='Enter')say();return}keys[e.code]=true;if(e.code==='Space')jump()});
+addEventListener('keyup',e=>keys[e.code]=false);
+const stick=$('stick');
+function steer(e){const r=stick.getBoundingClientRect();let x=(e.clientX-r.x)/60-1,z=1-(e.clientY-r.y)/60;const l=Math.max(1,Math.hypot(x,z));joy={x:x/l,z:z/l}}
+stick.onpointerdown=e=>{stick.setPointerCapture(e.pointerId);steer(e)};
+stick.onpointermove=e=>{if(stick.hasPointerCapture(e.pointerId))steer(e)};
+stick.onpointerup=stick.onpointercancel=()=>joy={x:0,z:0};
+// Drag the world to turn the camera
+c.onpointerdown=e=>{drag=e.clientX;c.setPointerCapture(e.pointerId)};
+c.onpointermove=e=>{if(drag!==null){yaw-=(e.clientX-drag)*.008;drag=e.clientX}};
+c.onpointerup=c.onpointercancel=()=>drag=null;
+
+const PRESETS={Ember:[11,1,0,0,0],Frost:[5,8,1,4,1],Midnight:[6,11,2,0,2],Sakura:[7,8,3,5,0],Honey:[3,9,4,2,2],Toxic:[11,3,5,1,1],Nova:[4,6,0,4,3],Sunny:[5,2,2,2,0]};
+for(const[n,l]of Object.entries(PRESETS)){const b=document.createElement('button');b.textContent=n;b.onclick=()=>{me.look=[...l];save()};$('presets').append(b)}
+let T,renderer,scene,camera,geo;
+const mats={},models=new Map();
+const mat=c=>mats[c]??=new T.MeshStandardMaterial({color:c,roughness:.75});
+function part(parent,shape,color,pos,size,rot){const m=new T.Mesh(geo[shape],mat(color));m.position.set(...pos);m.scale.set(...size);if(rot)m.rotation.set(...rot);m.castShadow=true;parent.add(m);return m}
+function build([shirt,skin,kind,hat,eyes]){
+  const g=new T.Group(),fur=COLORS[skin],light='#fff3e2',pink='#ff9bb3',dark='#1d1830',top=COLORS[shirt],acc=COLORS[(shirt+4)%12];
+  const limb=(x,y,w,len,c)=>{const j=new T.Group();j.position.set(x,y,0);part(j,'cap',c,[0,-len/2,0],[w,len/2,w]);g.add(j);return j};
+  g.legs=[limb(-.2,.62,.3,.55,fur),limb(.2,.62,.3,.55,fur)];
+  g.arms=[limb(-.45,1.3,.22,.65,fur),limb(.45,1.3,.22,.65,fur)];
+  g.arms[0].rotation.z=-.25;g.arms[1].rotation.z=.25;
+  part(g,'cap',top,[0,1,0],[.72,.42,.56]);part(g,'ball',light,[0,.98,.2],[.46,.55,.22]);
+  const h=new T.Group();h.position.y=1.9;g.add(h);
+  part(h,'ball',fur,[0,0,0],[1.08,.96,.98]);
+  part(h,'ball',light,[0,-.17,.41],[.5,.34,kind===0||kind===1?.52:.34]);
+  part(h,'ball',dark,[0,-.08,kind<2?.67:.58],[.14,.1,.1]);
+  for(const x of[-.22,.22]){
+    part(h,'ball','#ffffff',[x,.08,.43],[.24,eyes===1?.16:.29,.12]);
+    part(h,'ball',['#3a2a55','#1f7ae0','#1f9d60','#d6336c'][eyes],[x,.07,.485],[.15,eyes===1?.11:.2,.07]);
+    part(h,'ball','#ffffff',[x+.04,.13,.52],[.05,.05,.03]);
+    part(h,'ball',pink,[x*1.7,-.14,.39],[.14,.09,.05])}
+  for(const d of[-1,1]){const x=d*.34;
+    if(kind<3){const tall=[.6,.5,.4][kind];part(h,'cone',fur,[x,.5,0],[.38,tall,.22],[0,0,-d*.3]);part(h,'cone',pink,[x,.48,.07],[.2,tall*.65,.1],[0,0,-d*.3])}
+    if(kind===3){part(h,'cap',fur,[d*.22,.72,-.05],[.2,.42,.13],[0,0,-d*.18]);part(h,'cap',pink,[d*.22,.72,.02],[.1,.32,.05],[0,0,-d*.18])}
+    if(kind===4){part(h,'ball',fur,[d*.4,.4,0],[.36,.36,.2]);part(h,'ball',light,[d*.4,.4,.08],[.19,.19,.08])}
+    if(kind===5){part(h,'cone',light,[d*.28,.55,-.15],[.18,.55,.18],[-.6,0,-d*.3]);part(h,'cone',acc,[d*.56,.05,-.1],[.2,.4,.06],[0,0,-d*1.6])}}
+  const tail=new T.Group();tail.position.set(0,.75,-.28);g.add(tail);g.tail=tail;
+  const n=[6,6,7,1,1,8][kind];
+  for(let i=0;i<n;i++){const t=i/Math.max(1,n-1);
+    const w=kind<2?.24+Math.sin(t*2.6+.3)*.2:kind===2?.17:kind===5?.3-t*.2:.3;
+    part(tail,'ball',kind<2&&i>n-3?light:kind===3?light:fur,[0,kind===2?t*t*.8:t*.25,-i*(kind===2?.12:.15)],[w,w,w*1.15])}
+  if(hat===1)part(h,'ring',acc,[0,-.45,0],[.76,.76,.9],[Math.PI/2,0,0]);
+  if(hat===2){part(h,'cyl',acc,[0,.45,0],[1.2,.06,1.2]);part(h,'cyl',acc,[0,.64,0],[.6,.34,.6])}
+  if(hat===3){for(const x of[-.22,.22])part(h,'ring',dark,[x,.08,.54],[.3,.3,.3]);part(h,'cyl',dark,[0,.08,.54],[.14,.03,.03])}
+  if(hat===4){part(h,'ring',dark,[0,.05,0],[1.14,1.14,1.2]);for(const x of[-.56,.56])part(h,'ball',acc,[x,0,0],[.22,.34,.34])}
+  if(hat===5)part(h,'ring','#ffd83b',[0,.78,0],[.6,.6,.6],[Math.PI/2,0,0]);
+  return g}
+function setup(){
+  geo={ball:new T.SphereGeometry(.5,28,20),cap:new T.CapsuleGeometry(.5,1,8,20),cone:new T.ConeGeometry(.5,1,20),cyl:new T.CylinderGeometry(.5,.5,1,28),ring:new T.TorusGeometry(.5,.07,10,32)};
+  renderer=new T.WebGLRenderer({canvas:c,antialias:true});renderer.setPixelRatio(Math.min(2,devicePixelRatio));renderer.shadowMap.enabled=true;
+  scene=new T.Scene();scene.background=new T.Color('#2b2160');scene.fog=new T.Fog('#2b2160',20,45);
+  camera=new T.PerspectiveCamera(55,1,.1,80);
+  scene.add(new T.HemisphereLight('#dfe4ff','#4a3670',2));
+  const sun=new T.DirectionalLight('#ffd9b0',1.8);sun.position.set(6,12,5);sun.castShadow=true;sun.shadow.mapSize.set(1024,1024);
+  Object.assign(sun.shadow.camera,{left:-15,right:15,top:15,bottom:-15});scene.add(sun);
+  const still=(...a)=>part(scene,...a).receiveShadow=true;
+  still('cyl','#4b3f8f',[0,-.25,0],[30,.5,30]);still('cyl','#6656b5',[0,.01,0],[11,.02,11]);still('ring','#8ff0ff',[0,.05,0],[11,11,1],[Math.PI/2,0,0]);
+  for(let i=0;i<14;i++){const a=i/14*Math.PI*2,x=Math.sin(a)*13,z=Math.cos(a)*13;
+    if(i%2){still('cyl','#5a3b32',[x,.8,z],[.4,1.6,.4]);still('ball','#ff9ecb',[x,2.3,z],[2.4,2,2.4]);still('ball','#ffb8da',[x+.6,2.9,z],[1.4,1.2,1.4])}
+    else{still('cyl','#2a2450',[x,1.1,z],[.16,2.2,.16]);still('ball','#ffe8a3',[x,2.35,z],[.5,.5,.5])}}
+}
+function draw(t){
+  if(W!==innerWidth||H!==innerHeight){W=innerWidth;H=innerHeight;renderer.setSize(W,H,false);camera.aspect=W/H;camera.updateProjectionMatrix()}
+  camera.position.set(me.x-Math.sin(yaw)*7.5,me.y*.3+4.2,me.z-Math.cos(yaw)*7.5);camera.lookAt(me.x,1.5,me.z);camera.updateMatrixWorld();
+  const all=new Map([[me.id,me],...others]);
+  for(const[id,m]of models)if(!all.has(id)){scene.remove(m.g);m.tag.remove();models.delete(id)}
+  for(const[id,q]of all){
+    let m=models.get(id);const key=q.look.join();
+    if(!m||m.key!==key){if(m){scene.remove(m.g);m.tag.remove()}m={g:build(q.look),key,tag:document.createElement('div'),x:q.x,z:q.z};scene.add(m.g);$('tags').append(m.tag);models.set(id,m)}
+    const moving=Math.hypot(q.x-m.x,q.z-m.z)>.01;
+    m.x+=(q.x-m.x)*.3;m.z+=(q.z-m.z)*.3;m.g.position.set(m.x,q.y,m.z);m.g.rotation.y=q.a;
+    const swing=moving?Math.sin(t/90)*.7:0;
+    m.g.legs[0].rotation.x=swing;m.g.legs[1].rotation.x=-swing;m.g.arms[0].rotation.x=-swing;m.g.arms[1].rotation.x=swing;
+    m.g.tail.rotation.y=Math.sin(t/260)*.35;
+    const v=new T.Vector3(m.x,q.y+3.05,m.z).project(camera),talk=q.until>Date.now()?q.text:'';
+    m.tag.style.display=v.z<1?'':'none';m.tag.style.left=(v.x+1)*W/2+'px';m.tag.style.top=(1-v.y)*H/2+'px';
+    if(m.said!==talk+q.name){m.said=talk+q.name;m.tag.textContent='';if(talk){const b=document.createElement('b');b.textContent=talk;m.tag.append(b)}m.tag.append(q.name)}}
+  renderer.render(scene,camera);
+  $('info').textContent=status+' · '+(others.size+1)+' here · drag to look around';
+}
+function send(){channel?.send({type:'broadcast',event:'p',payload:{id:me.id,name:me.name,x:me.x,y:me.y,z:me.z,a:me.a,look:me.look,text:me.text,left:Math.max(0,me.until-Date.now())}})}
+function receive(p){const nums=[p.x,p.y,p.z,p.a];if(!valid(p.look)||!nums.every(Number.isFinite))return;
+  others.set(String(p.id),{name:String(p.name).slice(0,20),x:p.x,y:p.y,z:p.z,a:p.a,look:p.look,text:String(p.text).slice(0,80),until:Date.now()+Math.min(6000,+p.left||0),seen:Date.now()})}
+let last=0,sent=0,prev='';
+function loop(t){
+  const dt=Math.min(.05,(t-last)/1000);last=t;
+  const x=joy.x+!!(keys.KeyD||keys.ArrowRight)-!!(keys.KeyA||keys.ArrowLeft),z=joy.z+!!(keys.KeyW||keys.ArrowUp)-!!(keys.KeyS||keys.ArrowDown);
+  if(x||z){const wx=z*Math.sin(yaw)-x*Math.cos(yaw),wz=z*Math.cos(yaw)+x*Math.sin(yaw),clamp=v=>Math.max(-11,Math.min(11,v));
+    me.x=clamp(me.x+wx*5*dt);me.z=clamp(me.z+wz*5*dt);me.a=Math.atan2(wx,wz)}
+  vy-=20*dt;me.y=Math.max(0,me.y+vy*dt);if(me.y===0)vy=0;
+  // Send changes 8 times a second, and a heartbeat every 2 seconds
+  const state=[me.x,me.y,me.z,me.a].map(v=>v.toFixed(2)).join();
+  if(t-sent>125&&(state!==prev||t-sent>2000)){send();sent=t;prev=state}
+  others.forEach((o,id)=>{if(Date.now()-o.seen>8000)others.delete(id)});
+  draw(t);requestAnimationFrame(loop)}
+async function connect(){
+  const cdn=inDiscord?'/.proxy/npm':'https://cdn.jsdelivr.net/npm';
+  if(inDiscord){const{DiscordSDK}=await import(cdn+'/@discord/embedded-app-sdk@1.9.0/+esm');await new DiscordSDK('1586253557441503274').ready()}
+  if(!ANON_KEY)return;
+  const{createClient}=await import(cdn+'/@supabase/supabase-js@2.45.4/+esm');
+  const db=createClient(inDiscord?location.origin+'/.proxy/supabase':PROJECT,ANON_KEY);
+  const room=db.channel('hangout:'+(params.get('instance_id')||'lobby'));
+  room.on('broadcast',{event:'p'},m=>receive(m.payload)).subscribe(s=>{if(s==='SUBSCRIBED'){channel=room;status='Online';send()}})}
+import((inDiscord?'/.proxy/npm':'https://cdn.jsdelivr.net/npm')+'/three@0.160.0/build/three.module.js')
+  .then(m=>{T=m;setup();requestAnimationFrame(loop);return connect()})
+  .catch(e=>{console.error(e);$('info').textContent='Could not load: '+e.message});
+</script>
+</body>
+</html>
